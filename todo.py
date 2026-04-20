@@ -26,6 +26,21 @@ if sys.platform == 'win32':
         pass
 
 
+MAX_DESCRIPTION_LENGTH = 200
+MAX_TAG_LENGTH = 30
+MAX_TAGS_COUNT = 10
+
+
+class ValidationError(Exception):
+    def __init__(self, message):
+        self.message = message
+
+
+class SaveError(Exception):
+    def __init__(self, message):
+        self.message = message
+
+
 class Priority(Enum):
     HIGH = "高"
     MEDIUM = "中"
@@ -96,6 +111,77 @@ class Color:
         return cls.colorize(f"[INFO] {text}", cls.CYAN)
 
 
+class Validator:
+    
+    @staticmethod
+    def validate_task_id(task_id):
+        if task_id is None:
+            raise ValidationError("任务ID不能为空")
+        
+        if not isinstance(task_id, int):
+            raise ValidationError(f"任务ID必须是整数，当前类型: {type(task_id).__name__}")
+        
+        if task_id <= 0:
+            raise ValidationError(f"任务ID必须大于0，当前值: {task_id}")
+        
+        return True
+    
+    @staticmethod
+    def validate_description(description, allow_empty=False):
+        if description is None:
+            if allow_empty:
+                return None
+            raise ValidationError("任务描述不能为空")
+        
+        description = str(description).strip()
+        
+        if not description:
+            if allow_empty:
+                return None
+            raise ValidationError("任务描述不能为空，不能只包含空格")
+        
+        if len(description) > MAX_DESCRIPTION_LENGTH:
+            original_length = len(description)
+            description = description[:MAX_DESCRIPTION_LENGTH]
+            print(Color.warning(f"任务描述过长，已自动截断（原长度: {original_length}，限制: {MAX_DESCRIPTION_LENGTH}）"))
+        
+        return description
+    
+    @staticmethod
+    def validate_tags(tags, allow_empty=False):
+        if tags is None:
+            if allow_empty:
+                return None
+            return []
+        
+        if isinstance(tags, str):
+            tags = [t.strip() for t in tags.split(",") if t.strip()]
+        else:
+            tags = [str(t).strip() for t in tags if str(t).strip()]
+        
+        if not tags:
+            if allow_empty:
+                return None
+            return []
+        
+        if len(tags) > MAX_TAGS_COUNT:
+            print(Color.warning(f"标签数量过多，已自动截断（原数量: {len(tags)}，限制: {MAX_TAGS_COUNT}）"))
+            tags = tags[:MAX_TAGS_COUNT]
+        
+        validated_tags = []
+        for tag in tags:
+            if not tag:
+                continue
+            
+            if len(tag) > MAX_TAG_LENGTH:
+                print(Color.warning(f"标签 '{tag}' 过长，已自动截断（原长度: {len(tag)}，限制: {MAX_TAG_LENGTH}）"))
+                tag = tag[:MAX_TAG_LENGTH]
+            
+            validated_tags.append(tag)
+        
+        return validated_tags
+
+
 class TodoManager:
     def __init__(self, data_file=None):
         if data_file is None:
@@ -109,17 +195,48 @@ class TodoManager:
             return []
         try:
             with open(self.data_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
+                tasks = json.load(f)
+                validated_tasks = []
+                for task in tasks:
+                    if isinstance(task, dict) and "id" in task and isinstance(task["id"], int):
+                        validated_tasks.append(task)
+                return validated_tasks
+        except json.JSONDecodeError as e:
+            print(Color.error(f"数据文件格式错误，将忽略该文件: {str(e)}"))
+            return []
+        except PermissionError:
+            print(Color.error(f"没有权限读取数据文件: {self.data_file}"))
+            return []
+        except IOError as e:
+            print(Color.error(f"读取数据文件时出错: {str(e)}"))
             return []
 
     def _save_tasks(self):
         try:
+            data_dir = os.path.dirname(self.data_file)
+            if data_dir and not os.path.exists(data_dir):
+                try:
+                    os.makedirs(data_dir, exist_ok=True)
+                except PermissionError:
+                    raise SaveError(f"没有权限创建目录: {data_dir}")
+                except IOError as e:
+                    raise SaveError(f"创建目录失败: {str(e)}")
+            
             with open(self.data_file, "w", encoding="utf-8") as f:
                 json.dump(self.tasks, f, ensure_ascii=False, indent=2)
+            
             return True
-        except IOError:
-            return False
+            
+        except PermissionError:
+            raise SaveError(f"没有权限写入数据文件，请检查文件权限: {self.data_file}")
+        except IOError as e:
+            error_msg = str(e)
+            if "No space left on device" in error_msg or "磁盘空间不足" in error_msg:
+                raise SaveError("磁盘空间不足，无法保存任务数据！请清理磁盘空间后重试。")
+            else:
+                raise SaveError(f"保存任务数据失败: {error_msg}")
+        except Exception as e:
+            raise SaveError(f"保存任务数据时发生未知错误: {str(e)}")
 
     def _get_next_id(self):
         if not self.tasks:
@@ -127,12 +244,8 @@ class TodoManager:
         return max(task["id"] for task in self.tasks) + 1
 
     def add_task(self, description, priority=Priority.MEDIUM, tags=None):
-        if tags is None:
-            tags = []
-        if isinstance(tags, str):
-            tags = [t.strip() for t in tags.split(",") if t.strip()]
-        else:
-            tags = [str(t).strip() for t in tags if str(t).strip()]
+        description = Validator.validate_description(description, allow_empty=False)
+        tags = Validator.validate_tags(tags, allow_empty=True) or []
         
         task = {
             "id": self._get_next_id(),
@@ -144,10 +257,18 @@ class TodoManager:
             "completed_at": None
         }
         self.tasks.append(task)
-        self._save_tasks()
+        
+        try:
+            self._save_tasks()
+        except SaveError:
+            self.tasks.pop()
+            raise
+        
         return task
 
     def complete_task(self, task_id):
+        Validator.validate_task_id(task_id)
+        
         for task in self.tasks:
             if task["id"] == task_id:
                 if task["completed"]:
@@ -159,6 +280,8 @@ class TodoManager:
         return None
 
     def uncomplete_task(self, task_id):
+        Validator.validate_task_id(task_id)
+        
         for task in self.tasks:
             if task["id"] == task_id:
                 if not task["completed"]:
@@ -170,14 +293,28 @@ class TodoManager:
         return None
 
     def delete_task(self, task_id):
+        Validator.validate_task_id(task_id)
+        
         for i, task in enumerate(self.tasks):
             if task["id"] == task_id:
                 deleted = self.tasks.pop(i)
-                self._save_tasks()
+                try:
+                    self._save_tasks()
+                except SaveError:
+                    self.tasks.insert(i, deleted)
+                    raise
                 return deleted
         return None
 
     def update_task(self, task_id, description=None, priority=None, tags=None):
+        Validator.validate_task_id(task_id)
+        
+        if description is not None:
+            description = Validator.validate_description(description, allow_empty=False)
+        
+        if tags is not None:
+            tags = Validator.validate_tags(tags, allow_empty=True)
+        
         for task in self.tasks:
             if task["id"] == task_id:
                 if description is not None:
@@ -185,16 +322,14 @@ class TodoManager:
                 if priority is not None:
                     task["priority"] = priority.value
                 if tags is not None:
-                    if isinstance(tags, str):
-                        tags = [t.strip() for t in tags.split(",") if t.strip()]
-                    else:
-                        tags = [str(t).strip() for t in tags if str(t).strip()]
                     task["tags"] = tags
                 self._save_tasks()
                 return task
         return None
 
     def get_task(self, task_id):
+        Validator.validate_task_id(task_id)
+        
         for task in self.tasks:
             if task["id"] == task_id:
                 return task
@@ -389,7 +524,12 @@ def create_parser():
         prog="todo",
         description="命令行待办事项工具 - 高效管理您的任务",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
+        epilog=f"""
+配置说明:
+  任务描述最大长度: {MAX_DESCRIPTION_LENGTH} 字符
+  单个标签最大长度: {MAX_TAG_LENGTH} 字符
+  每个任务最大标签数: {MAX_TAGS_COUNT} 个
+
 示例:
   todo add "完成项目报告" -p high -t 工作,紧急
   todo list
@@ -405,11 +545,11 @@ def create_parser():
     subparsers = parser.add_subparsers(dest="command", help="可用命令")
     
     add_parser = subparsers.add_parser("add", help="添加新任务")
-    add_parser.add_argument("description", help="任务描述")
+    add_parser.add_argument("description", help="任务描述（不能为空）")
     add_parser.add_argument("-p", "--priority", default="medium", 
                            help="优先级: high/高, medium/中, low/低 (默认: medium)")
     add_parser.add_argument("-t", "--tags", default="", 
-                           help="标签,多个标签用逗号分隔")
+                           help="标签，多个标签用逗号分隔（可选）")
     
     list_parser = subparsers.add_parser("list", help="列出任务")
     list_parser.add_argument("-a", "--all", action="store_true", 
@@ -418,19 +558,19 @@ def create_parser():
     list_parser.add_argument("-k", "--keyword", help="按关键词搜索")
     
     complete_parser = subparsers.add_parser("complete", help="标记任务为已完成")
-    complete_parser.add_argument("id", type=int, help="任务ID")
+    complete_parser.add_argument("id", type=int, help="任务ID（必须是大于0的整数）")
     
     uncomplete_parser = subparsers.add_parser("uncomplete", help="标记任务为未完成")
-    uncomplete_parser.add_argument("id", type=int, help="任务ID")
+    uncomplete_parser.add_argument("id", type=int, help="任务ID（必须是大于0的整数）")
     
     delete_parser = subparsers.add_parser("delete", help="删除任务")
-    delete_parser.add_argument("id", type=int, help="任务ID")
+    delete_parser.add_argument("id", type=int, help="任务ID（必须是大于0的整数）")
     
     update_parser = subparsers.add_parser("update", help="更新任务")
-    update_parser.add_argument("id", type=int, help="任务ID")
-    update_parser.add_argument("-d", "--description", help="新的任务描述")
+    update_parser.add_argument("id", type=int, help="任务ID（必须是大于0的整数）")
+    update_parser.add_argument("-d", "--description", help="新的任务描述（不能为空）")
     update_parser.add_argument("-p", "--priority", help="新的优先级")
-    update_parser.add_argument("-t", "--tags", help="新的标签")
+    update_parser.add_argument("-t", "--tags", help="新的标签（多个用逗号分隔）")
     
     stats_parser = subparsers.add_parser("stats", help="显示任务统计")
     
@@ -449,72 +589,84 @@ def main():
     
     args = parser.parse_args()
     
-    if args.command == "add":
-        priority = Priority.from_str(args.priority)
-        task = manager.add_task(args.description, priority, args.tags)
-        print(color.success(f"任务添加成功! ID: {task['id']}"))
-        print(f"  描述: {task['description']}")
-        print(f"  优先级: {task['priority']}")
-        if task['tags']:
-            print(f"  标签: {', '.join(task['tags'])}")
-    
-    elif args.command == "list":
-        tasks = manager.list_tasks(
-            include_completed=args.all,
-            tag_filter=args.tag,
-            keyword=args.keyword
-        )
-        printer.print_tasks(tasks, show_completed=args.all)
-    
-    elif args.command == "complete":
-        result = manager.complete_task(args.id)
-        if result == "already_completed":
-            print(color.warning(f"任务 #{args.id} 已经是完成状态"))
-        elif result:
-            print(color.success(f"任务 #{args.id} 已标记为完成!"))
-            print(f"  描述: {result['description']}")
-        else:
-            print(color.error(f"未找到任务 ID: {args.id}"))
-    
-    elif args.command == "uncomplete":
-        result = manager.uncomplete_task(args.id)
-        if result == "already_incomplete":
-            print(color.warning(f"任务 #{args.id} 已经是未完成状态"))
-        elif result:
-            print(color.success(f"任务 #{args.id} 已标记为未完成!"))
-            print(f"  描述: {result['description']}")
-        else:
-            print(color.error(f"未找到任务 ID: {args.id}"))
-    
-    elif args.command == "delete":
-        result = manager.delete_task(args.id)
-        if result:
-            print(color.success(f"任务已删除!"))
-            print(f"  ID: {result['id']}")
-            print(f"  描述: {result['description']}")
-        else:
-            print(color.error(f"未找到任务 ID: {args.id}"))
-    
-    elif args.command == "update":
-        priority = Priority.from_str(args.priority) if args.priority else None
-        result = manager.update_task(
-            args.id,
-            description=args.description,
-            priority=priority,
-            tags=args.tags
-        )
-        if result:
-            print(color.success(f"任务 #{args.id} 已更新!"))
-            print(f"  描述: {result['description']}")
-            print(f"  优先级: {result['priority']}")
-            if result['tags']:
-                print(f"  标签: {', '.join(result['tags'])}")
-        else:
-            print(color.error(f"未找到任务 ID: {args.id}"))
-    
-    elif args.command == "stats":
-        stats = manager.get_statistics()
-        printer.print_statistics(stats)
+    try:
+        if args.command == "add":
+            priority = Priority.from_str(args.priority)
+            task = manager.add_task(args.description, priority, args.tags)
+            print(color.success(f"任务添加成功! ID: {task['id']}"))
+            print(f"  描述: {task['description']}")
+            print(f"  优先级: {task['priority']}")
+            if task['tags']:
+                print(f"  标签: {', '.join(task['tags'])}")
+        
+        elif args.command == "list":
+            tasks = manager.list_tasks(
+                include_completed=args.all,
+                tag_filter=args.tag,
+                keyword=args.keyword
+            )
+            printer.print_tasks(tasks, show_completed=args.all)
+        
+        elif args.command == "complete":
+            result = manager.complete_task(args.id)
+            if result == "already_completed":
+                print(color.warning(f"任务 #{args.id} 已经是完成状态"))
+            elif result:
+                print(color.success(f"任务 #{args.id} 已标记为完成!"))
+                print(f"  描述: {result['description']}")
+            else:
+                print(color.error(f"未找到任务 ID: {args.id}"))
+        
+        elif args.command == "uncomplete":
+            result = manager.uncomplete_task(args.id)
+            if result == "already_incomplete":
+                print(color.warning(f"任务 #{args.id} 已经是未完成状态"))
+            elif result:
+                print(color.success(f"任务 #{args.id} 已标记为未完成!"))
+                print(f"  描述: {result['description']}")
+            else:
+                print(color.error(f"未找到任务 ID: {args.id}"))
+        
+        elif args.command == "delete":
+            result = manager.delete_task(args.id)
+            if result:
+                print(color.success(f"任务已删除!"))
+                print(f"  ID: {result['id']}")
+                print(f"  描述: {result['description']}")
+            else:
+                print(color.error(f"未找到任务 ID: {args.id}"))
+        
+        elif args.command == "update":
+            priority = Priority.from_str(args.priority) if args.priority else None
+            result = manager.update_task(
+                args.id,
+                description=args.description,
+                priority=priority,
+                tags=args.tags
+            )
+            if result:
+                print(color.success(f"任务 #{args.id} 已更新!"))
+                print(f"  描述: {result['description']}")
+                print(f"  优先级: {result['priority']}")
+                if result['tags']:
+                    print(f"  标签: {', '.join(result['tags'])}")
+            else:
+                print(color.error(f"未找到任务 ID: {args.id}"))
+        
+        elif args.command == "stats":
+            stats = manager.get_statistics()
+            printer.print_statistics(stats)
+            
+    except ValidationError as e:
+        print(color.error(f"输入验证失败: {e.message}"))
+        sys.exit(1)
+    except SaveError as e:
+        print(color.error(f"保存失败: {e.message}"))
+        print(color.info("您的任务未被保存，请解决上述问题后重试。"))
+        sys.exit(1)
+    except Exception as e:
+        print(color.error(f"发生意外错误: {str(e)}"))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
